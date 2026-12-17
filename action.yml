@@ -1,0 +1,64 @@
+name: "DiffVise AI Patch & Supply-Chain Security Gate"
+author: "Past Light"
+description: "100% offline AI patch secret, slopsquatting dependency, SQL/RLS & swallowed-error gate outputting Job Summary & SARIF."
+
+branding:
+  icon: "lock"
+  color: "purple"
+
+inputs:
+  mode:
+    description: "Scan mode: diff (git diff against base-ref) or workspace (scan supported files under path)."
+    required: false
+    default: "diff"
+  path:
+    description: "Target directory or file path to audit."
+    required: false
+    default: "."
+  base-ref:
+    description: "Base git ref for diff mode. Defaults to GITHUB_BASE_REF, origin/main, or HEAD~1."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Output path for self-redacted SARIF 2.1.0 report."
+    required: false
+    default: "diffvise.sarif.json"
+  fail-on-critical:
+    description: "Fail the workflow step when CRITICAL security findings are detected (true or false)."
+    required: false
+    default: "true"
+  write-summary:
+    description: "Write a self-redacted Markdown report to GITHUB_STEP_SUMMARY (true or false)."
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "Audit verdict: PASS, WARN, or BLOCK."
+    value: ${{ steps.audit.outputs.verdict }}
+  findings-count:
+    description: "Total active findings."
+    value: ${{ steps.audit.outputs.findings-count }}
+  critical-count:
+    description: "Number of CRITICAL blocking findings."
+    value: ${{ steps.audit.outputs.critical-count }}
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 file."
+    value: ${{ steps.audit.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: audit
+      shell: python
+      env:
+        DV_MODE: ${{ inputs.mode }}
+        DV_PATH: ${{ inputs.path }}
+        DV_BASE_REF: ${{ inputs.base-ref }}
+        DV_SARIF_FILE: ${{ inputs.sarif-file }}
+        DV_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
+        DV_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        import os, runpy
+        script = os.path.join(os.environ["GITHUB_ACTION_PATH"], "src", "gate.py")
+        runpy.run_path(script, run_name="__main__")

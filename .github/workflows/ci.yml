@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate action.yml Marketplace metadata
+        shell: python
+        run: |
+          import pathlib, re
+          txt = pathlib.Path("action.yml").read_text(encoding="utf-8")
+          m_desc = re.search(r'^description:\s*"([^"]+)"', txt, re.M)
+          assert m_desc and len(m_desc.group(1)) <= 125
+          assert 'using: "composite"' in txt
+          assert 'icon: "lock"' in txt and 'color: "purple"' in txt
+          print("ACTION_YML_OK")
+      - name: Create synthetic dirty and clean AI patch fixtures
+        shell: python
+        run: |
+          import json, pathlib
+          tok = "sk_" + "live_" + "SYNTHETIC1122334455667788"
+          dirty = pathlib.Path("_ci_dirty")
+          dirty.mkdir(exist_ok=True)
+          (dirty / "app.ts").write_text(
+              f'const k = "{tok}";\n'
+              'const res = db.query(`SELECT * FROM users WHERE id = ${userId}`);\n'
+              'const agent = new https.Agent({ rejectUnauthorized: false });\n'
+              'try { run(); } catch (e) {}\n'
+              'child_process.exec(cmd);\n',
+              encoding="utf-8",
+          )
+          (dirty / "policy.sql").write_text("CREATE POLICY allow_all ON public.invoices FOR ALL USING (true);\n", encoding="utf-8")
+          (dirty / "package.json").write_text(json.dumps({"dependencies": {"lodash-utils-helper": "^1.0.0"}}), encoding="utf-8")
+          clean = pathlib.Path("_ci_clean")
+          clean.mkdir(exist_ok=True)
+          (clean / "safe.ts").write_text(
+              'const k = process.env.API_KEY;\n'
+              'const res = db.query("SELECT id FROM users WHERE id = $1", [userId]);\n'
+              'try { run(); } catch (err) { logger.error(err); throw err; }\n',
+              encoding="utf-8",
+          )
+      - name: Run Action on dirty fixture (expect BLOCK + zero secret echo)
+        id: dirty_run
+        uses: ./
+        with:
+          mode: workspace
+          path: _ci_dirty
+          sarif-file: _ci_dirty.sarif.json
+          fail-on-critical: "false"
+      - name: Assert dirty SARIF, redaction, and blocking exit
+        shell: python
+        env:
+          VERDICT: ${{ steps.dirty_run.outputs.verdict }}
+          CRIT: ${{ steps.dirty_run.outputs.critical-count }}
+        run: |
+          import json, os, pathlib, subprocess, sys
+          assert os.environ["VERDICT"] == "BLOCK"
+          assert int(os.environ["CRIT"]) >= 5
+          raw = pathlib.Path("_ci_dirty.sarif.json").read_text(encoding="utf-8")
+          assert "SYNTHETIC1122334455667788" not in raw
+          rules = {r["ruleId"] for r in json.loads(raw)["runs"][0]["results"]}
+          expected = {
+              "DV-SECRET-EMBEDDED",
+              "DV-SLOPSQUAT-DEP",
+              "DV-SQL-INJECTION",
+              "DV-RLS-PERMISSIVE",
+              "DV-AUTH-BYPASS",
+              "DV-SWALLOWED-ERROR",
+              "DV-DANGEROUS-EXEC",
+          }
+          assert expected <= rules, f"Missing: {expected - rules}"
+          env = dict(os.environ)
+          env.update({"DV_MODE": "workspace", "DV_PATH": "_ci_dirty", "DV_FAIL_ON_CRITICAL": "true", "DV_SARIF_FILE": "_ci_block.sarif.json"})
+          proc = subprocess.run([sys.executable, "src/gate.py"], env=env, capture_output=True, text=True)
+          assert proc.returncode == 1
+          print("DIRTY_RED_OK", sorted(rules))
+      - name: Run Action on clean fixture (expect PASS)
+        id: clean_run
+        uses: ./
+        with:
+          mode: workspace
+          path: _ci_clean
+          sarif-file: _ci_clean.sarif.json
+          fail-on-critical: "true"
+      - name: Assert clean PASS verdict
+        shell: python
+        env:
+          VERDICT: ${{ steps.clean_run.outputs.verdict }}
+          CNT: ${{ steps.clean_run.outputs.findings-count }}
+        run: |
+          import os
+          assert os.environ["VERDICT"] == "PASS" and int(os.environ["CNT"]) == 0
+          print("CLEAN_GREEN_OK")
